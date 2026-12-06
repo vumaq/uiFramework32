@@ -65,6 +65,7 @@ int drawTopBar(int lit, uint16_t c = 0xFFFF, bool hour24 = false, bool shadow = 
 }
 
 // bars for a signal strength (dBm)
-int barsFor(int rssi) { return rssi > -55 ? 4 : rssi > -65 ? 3 : rssi > -75 ? 2 : 1; }
+// (0 or above: no reading yet, as just after joining. Not full bars: none lit)
+int barsFor(int rssi) { return rssi >= 0 ? 0 : rssi > -55 ? 4 : rssi > -65 ? 3 : rssi > -75 ? 2 : 1; }
 
 }  // namespace ui32
