@@ -16,6 +16,7 @@ one place: change it here, and each project takes the change when it next update
 | `src/ui32_setup.h` | The setup network (192.168.4.1, every other address leading to the page) and joining the home Wi-Fi: `/api/scan`, `/api/wifi`, `/api/status`, `/api/appass`. |
 | `src/ui32_appass.h` | The setup network's own password: made up by the board (and shown on its screen), or typed on the page (never shown; a USB flash replaces it). |
 | `src/ui32_places.h` | `/api/places` (Open-Meteo's town search) and each time zone's POSIX rule. |
+| `src/ui32_power.h` | The AXP2101 power chip: USB power in, battery connected, charging, how full. The top line shows the battery when running off it. |
 | `src/ui32_screen.h` | The screen settings every board has: dimmer at night between two hours, and going dark when left alone (`SLEEP_CHOICES`: 1, 2, 5, 10, 30 min or never). |
 | `src/ui32_hold.h` | The 3 second hold that opens a board's settings: past a tap the screen fades to a fifth as it's held, so you know it's counting, then it fires. What it then does is up to the project. |
 | `src/ui32_panel.h` | The Waveshare ESP32-S3-Touch-AMOLED-1.8's screen (`ui32_pins.h`): landscape, double buffered, sent from core 0 while core 1 draws; screenshots. |

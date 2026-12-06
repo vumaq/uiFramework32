@@ -5,11 +5,17 @@
 //   ui32::drawTopBar(lit, colour, hour24, true)  // shadowed, for a bright background (weather32's sky)
 //   ui32::clockText(buf, sizeof buf, tm)    // "Sat 6  2:46pm" (hour24: "Sat 6  14:46")
 //   ui32::wifiBars(TOP_RIGHT, TOP_BASE - 1, lit, colour, shadow)  // just the bars (another line on the left)
+//   ui32::topRight(lit, colour, shadow)     // the bars, and the battery left of them when running off it
+//   ui32::topRightLeft()                    // where those start: a board's own things go left of here
+//
+// The battery (ui32_power.h; the board calls ui32::power::poll()) shows only off USB power: how full, in the colour
+// of the line, red when nearly empty.
 #pragma once
 #include <Arduino.h>
 #include <time.h>
 #include "ui32_text.h"
 #include "ui32_draw.h"
+#include "ui32_power.h"
 
 namespace ui32 {
 
@@ -49,7 +55,37 @@ void wifiBars(int right, int baseline, int lit, uint16_t c = 0xFFFF, bool shadow
   }
 }
 
-// the weekday, the day of the month and the time (once it's known) on the left, the Wi-Fi bars on the right; the time's right edge returned
+// a battery, its right end at `right`: outlined, filled as full as it is (red at 15% or less)
+static const int BATTERY_W = 26;  // with its nub
+void batteryIcon(int right, int baseline, int pct, uint16_t c = 0xFFFF, bool shadow = false) {
+  int x = right - BATTERY_W, y = baseline - 13, w = 23, h = 13;
+  uint16_t fill = pct >= 0 && pct <= 15 ? rgb(255, 110, 100) : c;
+  auto box = [&](int dx, int dy, uint16_t col, uint8_t a) {
+    for (int xx = x; xx < x + w; xx++) blend(xx + dx, y + dy, col, a), blend(xx + dx, y + h - 1 + dy, col, a);
+    for (int yy = y; yy < y + h; yy++) blend(x + dx, yy + dy, col, a), blend(x + w - 1 + dx, yy + dy, col, a);
+    for (int yy = y + 4; yy < y + h - 4; yy++)
+      for (int xx = x + w; xx < x + w + 3; xx++) blend(xx + dx, yy + dy, col, a);
+  };
+  if (shadow) box(1, 2, 0, 110);
+  box(0, 0, c, 255);
+  int inner = w - 6, n = pct < 0 ? 0 : max(1, inner * min(pct, 100) / 100);
+  for (int yy = y + 3; yy < y + h - 3; yy++)
+    for (int xx = x + 3; xx < x + 3 + n; xx++) blend(xx, yy, fill, 255);
+}
+
+// where the right-hand group (the bars, and the battery when it shows) starts
+static const int BARS_W = 28, BATTERY_GAP = 10;
+int topRightLeft() { return TOP_RIGHT - BARS_W - (power::onBattery() ? BATTERY_GAP + BATTERY_W : 0); }
+
+// the bars, and the battery left of them when running off it; returns where they start
+int topRight(int lit, uint16_t c = 0xFFFF, bool shadow = false) {
+  wifiBars(TOP_RIGHT, TOP_BASE - 1, lit, c, shadow);
+  if (power::onBattery()) batteryIcon(TOP_RIGHT - BARS_W - BATTERY_GAP, TOP_BASE - 1, power::percent, c, shadow);
+  return topRightLeft();
+}
+
+// the weekday, the day of the month and the time (once it's known) on the left, the Wi-Fi bars (and the battery) on
+// the right; the time's right edge returned
 int drawTopBar(int lit, uint16_t c = 0xFFFF, bool hour24 = false, bool shadow = false) {
   int x = TOP_LEFT;
   time_t now = time(nullptr);
@@ -60,7 +96,7 @@ int drawTopBar(int lit, uint16_t c = 0xFFFF, bool hour24 = false, bool shadow = 
     clockText(b, sizeof b, t, hour24);
     x += shadow ? drawTextShadow(fTop, b, TOP_LEFT, TOP_BASE, c) : drawText(fTop, b, TOP_LEFT, TOP_BASE, c);
   }
-  wifiBars(TOP_RIGHT, TOP_BASE - 1, lit, c, shadow);
+  topRight(lit, c, shadow);
   return x;
 }
 
