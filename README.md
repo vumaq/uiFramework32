@@ -40,7 +40,9 @@ git submodule add https://github.com/vumaq/uiFramework32 uiFramework32
   `place({...})`; its `fill()` calls `wifiFill(S)` and `placeFill(S)`.
 - Its `updater.h` sets `UI32_NAME`, `UI32_REPO`, `UI32_NVS`, `UI32_LOG`, `UI32_CORE` and includes `<ui32_updater.h>`;
   its web server calls `updater::routes(server)`.
-- Build with `arduino-cli compile --library uiFramework32 ...`.
+- Build with `arduino-cli compile --library uiFramework32 ...`. It needs, at the versions the boards are built and
+  tested with: the ESP32 core 4.0.0 (`arduino-cli core install esp32:esp32@4.0.0`), ArduinoJson 7.4.3, and for a
+  screen GFX Library for Arduino 1.7.0 (`arduino-cli lib install ArduinoJson@7.4.3 "GFX Library for Arduino@1.7.0"`).
 
 Taking a change: `git submodule update --remote uiFramework32`, rebuild the pages, check them, commit. Each project
 records which uiFramework32 it was built with, so a change here never reaches a release unchecked.
