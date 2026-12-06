@@ -16,7 +16,8 @@
 //   POST /api/wifi     {ssid, pass}: keep them and join
 //   GET  /api/status   joining: none / connecting / connected / failed, the address, whether the setup network is on,
 //                      and whether it's about to restart (joined a network set on the page)
-//   POST /api/appass   {pass}: the setup network's own password ("" for open), without a fixed one
+//   POST /api/appass   {pass}: the setup network's own password ("" for open, once a home Wi-Fi is saved), without a
+//                      fixed one. With no home Wi-Fi saved it always has one (the board's own, if none: needPass)
 #pragma once
 #include <Arduino.h>
 #include <WiFi.h>
@@ -62,8 +63,18 @@ struct Setup {
     homeSsid = s, homeSsidLen = sLen, homePass = p, homePassLen = pLen, saveHome = save;
   }
   const char *pass() const { return fixedPass ? fixedPass : apPass; }
+  bool haveHome() const { return homeSsid && homeSsid[0]; }
+
+  // with no home Wi-Fi saved (a new board), the setup network always has a password: one of the board's own (which
+  // the screen shows) if none is kept. Only once it's on a home network can the page make it open
+  void needPass() {
+    if (fixedPass || apPass[0] || haveHome()) return;
+    newApPass();
+    UI32_LOG.println("setup network: no home Wi-Fi yet, so a password of its own");
+  }
 
   void startAp() {
+    needPass();
     WiFi.setAutoReconnect(false);  // retrying a network that isn't there makes this one drop phones
     WiFi.mode(WIFI_AP_STA);
     WiFi.softAPConfig(AP_IP, AP_IP, IPAddress(255, 255, 255, 0));
@@ -168,6 +179,8 @@ struct Setup {
         if (!in["pass"].is<const char *>()) return srv->send(400, "text/plain", "need pass");
         const char *p = in["pass"];
         if (*p && !validApPass(p)) return srv->send(400, "text/plain", "8 to 63 letters, digits or symbols, no spaces");
+        if (!*p && !me->haveHome())
+          return srv->send(400, "text/plain", "it keeps a password until it's on your Wi-Fi");
         saveApPass(p);
         srv->send(200, "text/plain", "ok");
         if (me->apOn) me->restartApAt = millis() + 1500 | 1;  // once the answer has reached the page
@@ -189,6 +202,7 @@ struct Setup {
     }
     if (restartApAt && (long)(millis() - restartApAt) >= 0) {
       restartApAt = 0;
+      needPass();
       WiFi.softAP(ssid, pass()[0] ? pass() : nullptr);  // phones on it drop off and join again with the new password
     }
     if (joinState == 1) {  // joining: give up after 20 s (and stop retrying, which makes the setup network drop phones)
