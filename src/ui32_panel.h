@@ -9,9 +9,11 @@
 //   ui32::wantBrightness = 128;             // 0-255, applied with the next frame
 //   ui32::sendScreenshot(USBSerial);        // the last frame, for tools/screenshot.py
 //
-// Video (tube32): a frame at half size, (NW / 2) x (W / 2) in the panel's own layout, each pixel sent as four, with
-// no full-size frame drawn at all:
-//   ui32::presentHalf(buf);                 // buf must stay as it is until the next present
+// Video (tube32): a smaller frame, sw x sh in the panel's own layout (rows of sw, sh of them), scaled up to the whole
+// screen as it's sent (each pixel repeated: the nearest), with no full-size frame drawn at all:
+//   ui32::presentScaled(buf, sw, sh, be);   // buf must stay as it is until the next present; be: its pixels are
+//                                           //   already big-endian, as the panel takes them (quicker: none to swap)
+//   ui32::presentHalf(buf);                 // (NW / 2) x (W / 2): each pixel as four
 //   ui32::copyLastFrame(dst);               // the last frame sent, at full size (either kind)
 #pragma once
 #include <Arduino.h>
@@ -20,6 +22,9 @@
 #include "Arduino_GFX_Library.h"
 #include "ui32_pins.h"
 
+#ifndef UI32_FLUSH_CORE
+#define UI32_FLUSH_CORE 0  // the core frames are sent from
+#endif
 #ifndef UI32_QSPI_HZ
 #define UI32_QSPI_HZ 40000000  // the panel link's speed
 #endif
@@ -56,10 +61,17 @@ uint16_t *fbOut = nullptr;  // being sent / last sent
 SemaphoreHandle_t bufferFree, frameReady;
 uint16_t *volatile frameToSend = nullptr;
 volatile bool monoFrame = false;     // send the next frames grey
-volatile bool halfFrame = false;     // frameToSend is a half-size frame (presentHalf)
-const uint16_t *volatile lastHalf = nullptr;  // the last frame sent, when it was half size
+volatile bool halfFrame = false;     // frameToSend is a smaller frame (presentScaled)
+const uint16_t *volatile lastHalf = nullptr;  // the last frame sent, when it was a smaller one
+// for a smaller frame: which of its columns each of the panel's is, and which of its rows (times its row length)
+uint16_t scaleCol[NW];
+uint8_t scaleRep[NW];  // how many of the panel's columns each of its own fills (1 or 2: it's never more than twice)
+uint32_t scaleRow[W];
+int scaledW = 0, scaledH = 0;
+volatile bool scaledBE = false;
 volatile int wantBrightness = 0;     // 0-255
 volatile uint32_t framesSent = 0, flushUsTotal = 0;
+volatile uint32_t fillUsTotal = 0, waitUsTotal = 0;  // of the sending: getting pixels ready, waiting for the link
 Arduino_DataBus *bus = nullptr;
 Arduino_OLED *display = nullptr;  // SH8601 / CO5300: only for setting the panel up
 
@@ -111,10 +123,15 @@ static void panelWindow() {
 // a pixel of the last frame sent (i: its place in the panel's own layout, as idx gives)
 static inline uint16_t lastPixel(size_t i) {
   if (!lastHalf) return fbOut[i];
-  return lastHalf[(i / NW >> 1) * (NW / 2) + (i % NW >> 1)];
+  uint16_t v = lastHalf[scaleRow[i / NW] + scaleCol[i % NW]];
+  return scaledBE ? __builtin_bswap16(v) : v;
 }
 
-void sendFrame(const uint16_t *buf, bool mono = false, bool half = false) {
+uint16_t rowIn[NW], rowOut[NW + 2];  // (internal RAM: a smaller frame's row, and it scaled up and swapped)
+uint32_t rowFrom = UINT32_MAX;
+
+IRAM_ATTR void sendFrame(const uint16_t *buf, bool mono = false, bool half = false) {
+  rowFrom = UINT32_MAX;
   spi_device_acquire_bus(panelSpi, portMAX_DELAY);
   panelWindow();
   static spi_transaction_ext_t tr[2];
@@ -125,24 +142,45 @@ void sendFrame(const uint16_t *buf, bool mono = false, bool half = false) {
   while (done < total) {
     int b = k & 1;
     if (inflight == 2) {  // wait for the transfer that used this buffer
+      uint32_t w0 = micros();
       spi_transaction_t *r;
       spi_device_get_trans_result(panelSpi, &r, portMAX_DELAY);
       inflight--;
+      waitUsTotal += micros() - w0;
     }
+    uint32_t f0 = micros();
     size_t n = min((size_t)CHUNK, total - done);
     uint16_t *dst = txBuf[b];
     const uint16_t *src = buf + done;
-    if (half)  // each pixel twice along each row, each row twice
+    if (half)  // a smaller frame: a row at a time (each row of its own read once, in one go, scaled once)
       for (size_t p = done, end = done + n, o = 0; p < end;) {
         size_t row = p / NW, col = p % NW, m = min(end - p, (size_t)NW - col);
-        const uint16_t *s = buf + (row >> 1) * (NW / 2);
-        for (size_t i = 0; i < m; i++) dst[o + i] = __builtin_bswap16(s[(col + i) >> 1]);
+        uint32_t from = scaleRow[row];
+        if (from != rowFrom) {
+          rowFrom = from;
+          memcpy(rowIn, buf + from, scaledW * 2);
+          if (!scaledBE)
+            for (int c = 0; c < scaledW; c++) rowIn[c] = __builtin_bswap16(rowIn[c]);
+          if (scaledW * 2 == NW) {  // exactly twice: each pixel as a pair, a word at a time
+            uint32_t *o = (uint32_t *)rowOut;
+            for (int c = 0; c < scaledW; c++) o[c] = rowIn[c] * 0x10001u;
+          } else {  // each pixel once or twice (written twice either way; the next one goes over the second)
+            uint16_t *o = rowOut;
+            for (int c = 0; c < scaledW; c++) {
+              uint16_t v = rowIn[c];
+              o[0] = v, o[1] = v;
+              o += scaleRep[c];
+            }
+          }
+        }
+        memcpy(dst + o, rowOut + col, m * 2);
         o += m, p += m;
       }
     else if (mono)
       for (size_t i = 0; i < n; i++) dst[i] = __builtin_bswap16(toGrey(src[i]));
     else
       for (size_t i = 0; i < n; i++) dst[i] = __builtin_bswap16(src[i]);
+    fillUsTotal += micros() - f0;
     spi_transaction_ext_t &t = tr[b];
     memset(&t, 0, sizeof t);
     if (k == 0) {
@@ -201,13 +239,22 @@ void present() {
   xSemaphoreGive(frameReady);
 }
 
-// a half-size frame goes out, each pixel as four (fb and fbOut stay as they are)
-void presentHalf(const uint16_t *buf) {
-  xSemaphoreTake(bufferFree, portMAX_DELAY);
+// a smaller frame (sw x sh, the panel's layout) goes out at the whole screen's size (fb and fbOut stay as they are)
+void presentScaled(const uint16_t *buf, int sw, int sh, bool be = false) {
+  xSemaphoreTake(bufferFree, portMAX_DELAY);  // (the frame before has gone: the maps are free to change)
+  sw = constrain(sw, NW / 2, NW), sh = constrain(sh, W / 2, W);  // (never more than twice)
+  if (sw != scaledW || sh != scaledH) {
+    scaledW = sw, scaledH = sh;
+    memset(scaleRep, 0, sizeof scaleRep);
+    for (int c = 0; c < NW; c++) scaleCol[c] = c * sw / NW, scaleRep[scaleCol[c]]++;
+    for (int r = 0; r < W; r++) scaleRow[r] = (uint32_t)(r * sh / W) * sw;
+  }
+  scaledBE = be;
   frameToSend = (uint16_t *)buf;
   halfFrame = true, lastHalf = buf;
   xSemaphoreGive(frameReady);
 }
+void presentHalf(const uint16_t *buf, bool be = false) { presentScaled(buf, NW / 2, W / 2, be); }
 
 // the last frame sent, at full size, into dst (W x H pixels, the panel's layout)
 void copyLastFrame(uint16_t *dst) {
@@ -216,7 +263,7 @@ void copyLastFrame(uint16_t *dst) {
     return;
   }
   for (size_t row = 0; row < (size_t)W; row++)
-    for (size_t col = 0; col < (size_t)NW; col++) dst[row * NW + col] = lastHalf[(row >> 1) * (NW / 2) + (col >> 1)];
+    for (size_t col = 0; col < (size_t)NW; col++) dst[row * NW + col] = lastPixel(row * NW + col);
 }
 
 // set the panel up (v2: the CO5300 board), allocate the frame buffers and start sending from core 0.
@@ -239,7 +286,7 @@ bool panelStart(bool v2, uint8_t brightness, Print &log) {
   bufferFree = xSemaphoreCreateBinary();
   frameReady = xSemaphoreCreateBinary();
   xSemaphoreGive(bufferFree);
-  xTaskCreatePinnedToCore(flushTask, "flush", 4096, nullptr, 3, nullptr, 0);
+  xTaskCreatePinnedToCore(flushTask, "flush", 4096, nullptr, 3, nullptr, UI32_FLUSH_CORE);
   return ok;
 }
 
