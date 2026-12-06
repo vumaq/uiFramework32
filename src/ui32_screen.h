@@ -6,6 +6,13 @@
 //   ui32::nightNow(dimStart, dimEnd)          // the clock is between them (the same hour: never; no clock yet: no)
 //   ui32::sleepLevel(full, idleMs, sleepMin)  // full, a fifth of it past half the time, then 0 (dark)
 //
+// Plugged in or on battery (as Windows has): each has its own "goes dark after". The board's own setting is the one
+// on battery; the plugged-in one is kept here (in its own Preferences, "ui32"), and until it's set it's the same.
+// A board without a battery (or the power chip) is always plugged in.
+//   ui32::sleepNow(batteryMin)                // the minutes that count now (use it in place of the board's own)
+//   ui32::pluggedSleep(batteryMin)            // the plugged-in minutes, for the settings page
+//   ui32::savePluggedSleep(m)                 // from the settings page (one of SLEEP_CHOICES)
+//
 // With the settings page open, the screen shows the brightness being set, so a change shows straight away (day or
 // night): the day's, or the night's for a few seconds after that's changed.
 //   ui32::BrightPreview preview;
@@ -14,6 +21,8 @@
 #pragma once
 #include <Arduino.h>
 #include <time.h>
+#include <Preferences.h>
+#include "ui32_power.h"
 
 namespace ui32 {
 
@@ -42,6 +51,30 @@ inline int sleepLevel(int full, uint32_t idleMs, uint8_t sleepMin) {
   if (idleMs < sleepMs) return max(1, full / 5);
   return 0;
 }
+
+inline uint8_t plugSleep = 254;  // the plugged-in minutes (254: not read yet; 255: not set, the battery's)
+
+inline uint8_t pluggedSleep(uint8_t batteryMin) {
+  if (plugSleep == 254) {
+    Preferences p;
+    plugSleep = p.begin("ui32", true) ? p.getUChar("plugSleep", 255) : 255;
+    p.end();
+    if (!validSleep(plugSleep)) plugSleep = 255;
+  }
+  return plugSleep == 255 ? batteryMin : plugSleep;
+}
+
+inline void savePluggedSleep(uint8_t m) {
+  if (!validSleep(m) || m == plugSleep) return;
+  Preferences p;
+  if (p.begin("ui32", false)) {
+    p.putUChar("plugSleep", m);
+    p.end();
+  }
+  plugSleep = m;
+}
+
+inline uint8_t sleepNow(uint8_t batteryMin) { return power::onBattery() ? batteryMin : pluggedSleep(batteryMin); }
 
 struct BrightPreview {
   uint32_t nightAt = 0;  // when the night's brightness was changed (0: the day's is shown)
