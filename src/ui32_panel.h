@@ -8,6 +8,11 @@
 //   ui32::present();                        // send it (and swap: fbOut is what was sent)
 //   ui32::wantBrightness = 128;             // 0-255, applied with the next frame
 //   ui32::sendScreenshot(USBSerial);        // the last frame, for tools/screenshot.py
+//
+// Video (tube32): a frame at half size, (NW / 2) x (W / 2) in the panel's own layout, each pixel sent as four, with
+// no full-size frame drawn at all:
+//   ui32::presentHalf(buf);                 // buf must stay as it is until the next present
+//   ui32::copyLastFrame(dst);               // the last frame sent, at full size (either kind)
 #pragma once
 #include <Arduino.h>
 #include "esp_heap_caps.h"
@@ -51,6 +56,8 @@ uint16_t *fbOut = nullptr;  // being sent / last sent
 SemaphoreHandle_t bufferFree, frameReady;
 uint16_t *volatile frameToSend = nullptr;
 volatile bool monoFrame = false;     // send the next frames grey
+volatile bool halfFrame = false;     // frameToSend is a half-size frame (presentHalf)
+const uint16_t *volatile lastHalf = nullptr;  // the last frame sent, when it was half size
 volatile int wantBrightness = 0;     // 0-255
 volatile uint32_t framesSent = 0, flushUsTotal = 0;
 Arduino_DataBus *bus = nullptr;
@@ -101,7 +108,13 @@ static void panelWindow() {
   panelCmd(0x2C, nullptr, 0);  // memory write
 }
 
-void sendFrame(const uint16_t *buf, bool mono = false) {
+// a pixel of the last frame sent (i: its place in the panel's own layout, as idx gives)
+static inline uint16_t lastPixel(size_t i) {
+  if (!lastHalf) return fbOut[i];
+  return lastHalf[(i / NW >> 1) * (NW / 2) + (i % NW >> 1)];
+}
+
+void sendFrame(const uint16_t *buf, bool mono = false, bool half = false) {
   spi_device_acquire_bus(panelSpi, portMAX_DELAY);
   panelWindow();
   static spi_transaction_ext_t tr[2];
@@ -119,7 +132,14 @@ void sendFrame(const uint16_t *buf, bool mono = false) {
     size_t n = min((size_t)CHUNK, total - done);
     uint16_t *dst = txBuf[b];
     const uint16_t *src = buf + done;
-    if (mono)
+    if (half)  // each pixel twice along each row, each row twice
+      for (size_t p = done, end = done + n, o = 0; p < end;) {
+        size_t row = p / NW, col = p % NW, m = min(end - p, (size_t)NW - col);
+        const uint16_t *s = buf + (row >> 1) * (NW / 2);
+        for (size_t i = 0; i < m; i++) dst[o + i] = __builtin_bswap16(s[(col + i) >> 1]);
+        o += m, p += m;
+      }
+    else if (mono)
       for (size_t i = 0; i < n; i++) dst[i] = __builtin_bswap16(toGrey(src[i]));
     else
       for (size_t i = 0; i < n; i++) dst[i] = __builtin_bswap16(src[i]);
@@ -158,7 +178,7 @@ void flushTask(void *) {
   for (;;) {
     xSemaphoreTake(frameReady, portMAX_DELAY);
     uint32_t t0 = micros();
-    sendFrame(frameToSend, monoFrame);
+    sendFrame(frameToSend, monoFrame, halfFrame);
     if (wantBrightness != lastBrightness) {
       lastBrightness = wantBrightness;
       panelBrightness(lastBrightness);
@@ -177,7 +197,26 @@ void present() {
   fb = fbOut;
   fbOut = done;
   frameToSend = done;
+  halfFrame = false, lastHalf = nullptr;
   xSemaphoreGive(frameReady);
+}
+
+// a half-size frame goes out, each pixel as four (fb and fbOut stay as they are)
+void presentHalf(const uint16_t *buf) {
+  xSemaphoreTake(bufferFree, portMAX_DELAY);
+  frameToSend = (uint16_t *)buf;
+  halfFrame = true, lastHalf = buf;
+  xSemaphoreGive(frameReady);
+}
+
+// the last frame sent, at full size, into dst (W x H pixels, the panel's layout)
+void copyLastFrame(uint16_t *dst) {
+  if (!lastHalf) {
+    memcpy(dst, fbOut, (size_t)W * H * 2);
+    return;
+  }
+  for (size_t row = 0; row < (size_t)W; row++)
+    for (size_t col = 0; col < (size_t)NW; col++) dst[row * NW + col] = lastHalf[(row >> 1) * (NW / 2) + (col >> 1)];
 }
 
 // set the panel up (v2: the CO5300 board), allocate the frame buffers and start sending from core 0.
@@ -210,7 +249,7 @@ void sendScreenshot(Stream &out) {
   out.printf("SHOT %d %d\n", W, H);
   static uint16_t row[W];
   for (int y = 0; y < H; y++) {
-    for (int x = 0; x < W; x++) row[x] = fbOut[idx(x, y)];
+    for (int x = 0; x < W; x++) row[x] = lastPixel(idx(x, y));
     const uint8_t *p = (const uint8_t *)row;
     size_t left = sizeof row;
     while (left) {
